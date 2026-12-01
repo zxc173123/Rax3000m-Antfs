@@ -7,6 +7,36 @@
 # https://github.com/P3TERX/Actions-OpenWrt
 # Description: Build OpenWrt using GitHub Actions
 #
+# ===== 本次修复说明（2026-12-01）=====
+# [报错] Too many retries.
+#   来源是 "Upload firmware to release" 这一步的 softprops/action-gh-release@v1：
+#   它调用 GitHub Releases API 上传固件时反复重试失败。两处改动解决：
+#     a) 升级到 @v3（Node 24 运行时，官方已声明 v2.6.2 为最后维护版本）；
+#     b) 新增顶层 permissions: contents: write —— 默认 token 无写权限时 API 返回 403，
+#        动作会一直重试到上限，正是这条报错最常见的成因。
+#
+# [警告 x4] set-output command is deprecated
+#   所有 echo "::set-output name=x::y" 已改为 Environment File 写法
+#   echo "x=y" >> $GITHUB_OUTPUT。
+#
+# [警告 x1] Node.js 20 is deprecated（点名 delete-older-releases@v0.1.0 与 action-gh-release@v1）
+#   action-gh-release 升到 v3 后消除；delete-older-releases 升到最新 v0.3.4。
+#   注意：该 action 上游运行时仍是 Node 20，若升级后这条警告依旧出现，属于无害提示，
+#   不影响发布结果，只能等上游更新。
+#   同时把 actions/checkout 固定到 @v5、actions/upload-artifact 固定到 @v6（均为 Node 24），
+#   避免继续引用 @main 分支被自动漂移到旧运行时。
+#
+# [隐患] git.io 短链接服务已于 2022-04-29 停止跳转，原命令
+#   apt-get install $(curl -fsSL git.io/depends-ubuntu-2004) 必然失败。
+#   现改为显式包清单 + 存在性过滤：仓库里找不到的包自动跳过，不会因个别包名
+#   在不同 Ubuntu 版本上的差异而让整个步骤失败。
+#   同理 git.io/file-transfer 也已失效，cowtransfer / wetransfer 两步仅作保留，
+#   请保持 UPLOAD_COWTRANSFER / UPLOAD_WETRANSFER 为 false，开启会直接失败。
+#
+# [提示] ubuntu-22.04 已于 2026-09-17 进入弃用期，2027-04-17 正式下线。
+#   这里暂时保留 22.04：immortalwrt-mt798x 的 openwrt-21.02 是较老分支，
+#   在 24.04 上更容易缺旧工具链而编译失败。若将来遇到 runner 环境相关失败，
+#   再把 runs-on 改成 ubuntu-24.04 并同步适配依赖。
 
 name: RAX3000M-Docker
 
@@ -18,6 +48,12 @@ on:
         description: 'SSH connection to Actions'
         required: false
         default: 'false'
+
+# contents: write 允许创建/删除 Release 与标签，修复上传固件时的 403 重试；
+# actions: write 供 "Delete workflow runs" 清理历史运行记录使用。
+permissions:
+  contents: write
+  actions: write
 
 env:
   REPO_URL: https://github.com/hanwckf/immortalwrt-mt798x
@@ -39,7 +75,7 @@ jobs:
 
     steps:
     - name: Checkout
-      uses: actions/checkout@main
+      uses: actions/checkout@v5
 
     - name: Initialization environment
       env:
@@ -47,7 +83,23 @@ jobs:
       run: |
         sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc
         sudo -E apt-get -qq update
-        sudo -E apt-get -qq install $(curl -fsSL git.io/depends-ubuntu-2004)
+        # 原写法：sudo -E apt-get -qq install $(curl -fsSL git.io/depends-ubuntu-2004)
+        # git.io 已停服，改为显式清单；apt-cache 过滤掉当前源里不存在的包，避免整步失败。
+        OPENWRT_PKGS="build-essential clang bison flex g++ gawk gcc-multilib g++-multilib \
+        gettext git device-tree-compiler libncurses5-dev libncursesw5-dev libssl-dev \
+        libelf-dev python3 python3-setuptools rsync swig unzip zlib1g-dev file wget \
+        ccache cmake curl fastjar gnutls-bin help2man intltool libglib2.0-dev \
+        libpython3-dev lzip make ninja-build pkgconf quilt scons squashfs-tools \
+        subversion time upx-ucl xmlto xxd xz-utils zstd p7zip-full liblzma-dev \
+        antlr3 asciidoc autoconf automake autopoint binutils bzip2 cpio libtool \
+        libpcre3-dev msmtp nano patch python3-pyelftools qemu-utils u-boot-tools"
+        INSTALL_PKGS=""
+        for p in $OPENWRT_PKGS; do
+          if apt-cache show "$p" >/dev/null 2>&1; then
+            INSTALL_PKGS="$INSTALL_PKGS $p"
+          fi
+        done
+        sudo -E apt-get -qq install -y $INSTALL_PKGS
         sudo -E apt-get -qq autoremove --purge
         sudo -E apt-get -qq clean
         sudo timedatectl set-timezone "$TZ"
@@ -104,7 +156,7 @@ jobs:
         cd openwrt
         echo -e "$(nproc) thread compile"
         make -j$(nproc) || make -j1 || make -j1 V=s
-        echo "::set-output name=status::success"
+        echo "status=success" >> $GITHUB_OUTPUT
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
@@ -114,7 +166,7 @@ jobs:
       run: df -hT
 
     - name: Upload bin directory
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v6
       if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
       with:
         name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
@@ -127,23 +179,25 @@ jobs:
         cd openwrt/bin/targets/*/*
         rm -rf packages
         echo "FIRMWARE=$PWD" >> $GITHUB_ENV
-        echo "::set-output name=status::success"
+        echo "status=success" >> $GITHUB_OUTPUT
 
     - name: Upload firmware directory
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v6
       if: steps.organize.outputs.status == 'success' && !cancelled()
       with:
         name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: ${{ env.FIRMWARE }}
 
+    # 以下两步依赖的 git.io/file-transfer 已随 git.io 停服而失效，保持开关为 false。
     - name: Upload firmware to cowtransfer
       id: cowtransfer
       if: steps.organize.outputs.status == 'success' && env.UPLOAD_COWTRANSFER == 'true' && !cancelled()
       run: |
         curl -fsSL git.io/file-transfer | sh
         ./transfer cow --block 2621440 -s -p 64 --no-progress ${FIRMWARE} 2>&1 | tee cowtransfer.log
-        echo "::warning file=cowtransfer.com::$(cat cowtransfer.log | grep https)"
-        echo "::set-output name=url::$(cat cowtransfer.log | grep https | cut -f3 -d" ")"
+        COW_URL=$(grep https cowtransfer.log | cut -f3 -d'"')
+        echo "::warning file=cowtransfer.com::${COW_URL}"
+        echo "url=${COW_URL}" >> $GITHUB_OUTPUT
 
     - name: Upload firmware to WeTransfer
       id: wetransfer
@@ -151,8 +205,9 @@ jobs:
       run: |
         curl -fsSL git.io/file-transfer | sh
         ./transfer wet -s -p 16 --no-progress ${FIRMWARE} 2>&1 | tee wetransfer.log
-        echo "::warning file=wetransfer.com::$(cat wetransfer.log | grep https)"
-        echo "::set-output name=url::$(cat wetransfer.log | grep https | cut -f3 -d" ")"
+        WET_URL=$(grep https wetransfer.log | cut -f3 -d'"')
+        echo "::warning file=wetransfer.com::${WET_URL}"
+        echo "url=${WET_URL}" >> $GITHUB_OUTPUT
 
     - name: Generate release tag
       id: tag
@@ -162,20 +217,20 @@ jobs:
         DEVICE_NAME=${{ env.DEVICE_NAME }}      # 设备名称
         DATE_TAG=$(date +"%Y%m%d")              # 日期格式：20250106
         ADDITIONAL_INFO="Antfs-Docker"                 # 附加信息，可以根据需要修改
-        
+
         # 创建release标签
         RELEASE_TAG="${DEVICE_NAME#_}-${DATE_TAG}-${ADDITIONAL_INFO}"
-        
-        echo "::set-output name=release_tag::${RELEASE_TAG}"
-        
+
+        echo "release_tag=${RELEASE_TAG}" >> $GITHUB_OUTPUT
+
         # 创建 release.txt 文件，添加下载链接
         touch release.txt
         [ $UPLOAD_COWTRANSFER = true ] && echo "🔗 [Cowtransfer](${{ steps.cowtransfer.outputs.url }})" >> release.txt
         [ $UPLOAD_WETRANSFER = true ] && echo "🔗 [WeTransfer](${{ steps.wetransfer.outputs.url }})" >> release.txt
-        echo "::set-output name=status::success"
+        echo "status=success" >> $GITHUB_OUTPUT
 
     - name: Upload firmware to release
-      uses: softprops/action-gh-release@v1
+      uses: softprops/action-gh-release@v3
       if: steps.tag.outputs.status == 'success' && !cancelled()
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -191,7 +246,7 @@ jobs:
         keep_minimum_runs: 3
 
     - name: Remove old Releases
-      uses: dev-drprasad/delete-older-releases@v0.1.0
+      uses: dev-drprasad/delete-older-releases@v0.3.4
       if: env.UPLOAD_RELEASE == 'true' && !cancelled()
       with:
         keep_latest: 9
